@@ -314,6 +314,19 @@ On the FREE plan that is **$0.0025 per article** and about **$0.00005** to start
 
 Schedule runs with Apify, or connect via **Make**, **Zapier**, **n8n**, Slack, and webhooks for automated news monitoring.
 
+### Zapier template: negative watchlist → Slack
+
+Use the guided template to post new negative AAPL / TSLA / NVDA headlines to Slack when the [negative-watchlist-news-alerts](https://apify.com/vamsi-krishna/stock-market-news-collector/examples/negative-watchlist-news-alerts) task finishes:
+
+→ [Negative stock watchlist news to Slack](https://zapier.com/templates/details/negative-stock-watchlist-news-to-slack-448438?secret=MTp0ZW1wbGF0ZTpWZDhJSEZkWS0yR1doTk5Ub2FrdWtGTTFvRWVMSkxGQ0ZmeGtVMGsyZHdrOm5sanJtZA)
+
+1. Open the template and connect **Apify** + **Slack**
+2. Pick the negative-watchlist task (or your duplicate) and a Slack channel
+3. In Apify, schedule that task daily at **9:00 AM America/New_York** (or your preferred time)
+4. Publish the Zap — empty runs are filtered so quiet mornings stay silent
+
+You can also use Apify’s built-in Slack integration for a simpler one-app alert path.
+
 ## ❓ FAQ
 
 ### Why use this instead of a Google News scraper / NewsAPI?
@@ -342,7 +355,7 @@ Usually an explicit `includeKeywords` list, a short `hoursBack` window, or `only
 
 ### Why did Yahoo ticker feeds fail with 429?
 
-Yahoo Finance sometimes rate-limits its RSS when several ticker feeds are requested at once. The Actor fetches ticker feeds one at a time with backoff on HTTP 429. If a feed still fails, check `OUTPUT.failures`, retry later, or set `useTickerFeeds: false` and rely on Google News `searchQueries` / preset feeds. Also raise `maxItems` (and your run spending limit) if the dataset was cut short.
+Yahoo’s ticker RSS often works in a normal browser but returns **HTTP 429** from cloud/datacenter IPs (including Apify). The Actor fetches ticker feeds one at a time with backoff, and if Yahoo still rate-limits, it **automatically falls back to Google News** for that symbol (`NVDA OR "Nvidia"`, etc.). Check `OUTPUT.feedStats` for `(Yahoo fallback)` rows. You can also set `useTickerFeeds: false` and use `searchQueries` only. Raise `maxItems` (and your run spending limit) if the dataset was cut short.
 
 ### Why do Google News results include shopping or off-topic hits?
 

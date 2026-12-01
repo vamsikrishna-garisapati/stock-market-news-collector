@@ -42,6 +42,10 @@
     {
       "question": "Can I change the sentiment threshold or tickers?",
       "answer": "Yes. Duplicate the task, edit tickers or maxSentimentScore, then schedule it. Enrichment must stay on for sentiment filtering."
+    },
+    {
+      "question": "Is there a Zapier template for Slack alerts?",
+      "answer": "Yes. Use the guided template “Negative stock watchlist news to Slack”, connect Apify and Slack, then schedule this task daily (e.g. 9am ET) in Apify Console."
     }
   ],
   "seoKeywords": [

@@ -1,5 +1,11 @@
 import { Actor, log } from 'apify';
-import { EVENT_TYPE_IDS, classifyEvents, detectCompanies, scoreSentiment } from './enrich.js';
+import {
+    EVENT_TYPE_IDS,
+    buildTickerSearchQuery,
+    classifyEvents,
+    detectCompanies,
+    scoreSentiment,
+} from './enrich.js';
 import { DEFAULT_PRESET, FEED_PRESETS, USER_AGENT, createParser } from './feeds.js';
 import { addFullText } from './fulltext.js';
 import { deriveStateKey, loadSeenArticles, saveSeenArticles } from './state.js';
@@ -421,6 +427,8 @@ await Actor.main(async () => {
         const failures = [];
         const feedStats = [];
 
+        const yahooTickerFallbacks = [];
+
         for (let i = 0; i < feedResults.length; i += 1) {
             const feed = feeds[i];
             const outcome = feedResults[i];
@@ -439,6 +447,69 @@ await Actor.main(async () => {
                 failures.push({ feed: feed.url, name: feedLabel(feed), error: errorMessage });
                 feedStats.push({ feed: feed.url, name: feedLabel(feed), status: 'failed', error: errorMessage });
                 log.warning(`Feed permanently failed: ${feed.url} — ${errorMessage}`);
+
+                // Yahoo ticker RSS is often 429 from cloud IPs even when browsers work.
+                // Fall back to Google News for that symbol so watchlists still get coverage.
+                if (feed.ticker && (isRateLimitError(outcome.reason) || /\b429\b|status code 429/i.test(errorMessage))) {
+                    const query = buildTickerSearchQuery(feed.ticker);
+                    if (query) yahooTickerFallbacks.push({ ticker: feed.ticker, query });
+                }
+            }
+        }
+
+        if (yahooTickerFallbacks.length) {
+            const fallbackQueries = yahooTickerFallbacks.map((entry) => entry.query);
+            warn(
+                warnings,
+                `Yahoo ticker feeds rate-limited; falling back to Google News for: ${yahooTickerFallbacks.map((e) => e.ticker).join(', ')}`,
+            );
+            await Actor.setStatusMessage(`Yahoo rate-limited — fetching Google News for ${yahooTickerFallbacks.length} ticker(s)...`);
+
+            const { feeds: fallbackFeeds, skipped: fallbackSkipped } = buildGoogleNewsFeeds(fallbackQueries, {
+                language: input.searchLanguage,
+                country: input.searchCountry,
+                hoursBack,
+            });
+            for (const entry of fallbackSkipped) {
+                warn(warnings, `Ticker Google News fallback skipped "${entry.query}": ${entry.reason}`);
+            }
+
+            // Attach ticker so items get the symbol even when the headline omits it.
+            const tickerByQuery = new Map(yahooTickerFallbacks.map((e) => [e.query, e.ticker]));
+            for (const feed of fallbackFeeds) {
+                const ticker = tickerByQuery.get(feed.query);
+                if (ticker) feed.ticker = ticker;
+            }
+
+            const fallbackResults = await fetchAllFeeds(fallbackFeeds, async (feed) => {
+                const parsedFeed = await parseFeedWithRetries(parser, feed, feedRetries);
+                const items = processFeedItems(parsedFeed, feed, fetchedAt, filters, { enrich, maxItemsPerFeed });
+                log.info(`Fallback fetched ${parsedFeed.items?.length || 0} item(s), kept ${items.length} from ${feedLabel(feed)}`);
+                return { itemCount: parsedFeed.items?.length || 0, items };
+            });
+
+            for (let i = 0; i < fallbackResults.length; i += 1) {
+                const feed = fallbackFeeds[i];
+                const outcome = fallbackResults[i];
+                if (outcome.status === 'fulfilled') {
+                    results.push(...outcome.value.items);
+                    feedStats.push({
+                        feed: feed.url,
+                        name: `${feedLabel(feed)} (Yahoo fallback)`,
+                        status: 'ok',
+                        rawItems: outcome.value.itemCount,
+                        keptItems: outcome.value.items.length,
+                    });
+                } else {
+                    const errorMessage = outcome.reason?.message || String(outcome.reason);
+                    failures.push({ feed: feed.url, name: `${feedLabel(feed)} (Yahoo fallback)`, error: errorMessage });
+                    feedStats.push({
+                        feed: feed.url,
+                        name: `${feedLabel(feed)} (Yahoo fallback)`,
+                        status: 'failed',
+                        error: errorMessage,
+                    });
+                }
             }
         }
 

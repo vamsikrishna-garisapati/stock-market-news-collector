@@ -132,10 +132,33 @@ const COMPANY_DIRECTORY = [
     name,
     exchange,
     sector,
+    aliases,
     pattern: new RegExp(`(?<![A-Za-z0-9&])(?:${aliases.map(escapeRegex).join('|')})(?![A-Za-z0-9&])`),
 }));
 
 const COMPANY_BY_TICKER = new Map(COMPANY_DIRECTORY.map((company) => [company.ticker, company]));
+
+/** Lookup a known company by ticker (e.g. NVDA → Nvidia). */
+export function getCompanyByTicker(ticker) {
+    const key = String(ticker ?? '').trim().replace(/^\$/, '').toUpperCase();
+    const company = COMPANY_BY_TICKER.get(key);
+    return company ? toCompanyDetails(company) : null;
+}
+
+/**
+ * Google News query for a ticker when Yahoo RSS is blocked/rate-limited.
+ * Prefers SYMBOL OR "Company alias" for better relevance.
+ */
+export function buildTickerSearchQuery(ticker) {
+    const key = String(ticker ?? '').trim().replace(/^\$/, '').toUpperCase();
+    if (!key) return '';
+    const company = COMPANY_BY_TICKER.get(key);
+    const alias = company?.aliases?.find((name) => String(name).length >= 3) || null;
+    if (alias && alias.toUpperCase() !== key) {
+        return `${key} OR "${alias}"`;
+    }
+    return key;
+}
 
 const EVENT_PATTERNS = {
     earnings: [/\b(earnings|quarterly results|eps|q[1-4] (results|revenue|profit|sales)|(beats?|miss(es|ed)?|tops) (estimates|expectations|forecasts)|revenue (beat|miss)|profit (rises|falls|jumps|drops))\b/i],

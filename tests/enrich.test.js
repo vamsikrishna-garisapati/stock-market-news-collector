@@ -1,6 +1,24 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyEvents, detectCompanies, scoreSentiment } from '../src/enrich.js';
+import {
+    buildTickerSearchQuery,
+    classifyEvents,
+    detectCompanies,
+    getCompanyByTicker,
+    scoreSentiment,
+} from '../src/enrich.js';
+
+describe('buildTickerSearchQuery', () => {
+    it('uses symbol OR company alias for known tickers', () => {
+        assert.equal(buildTickerSearchQuery('NVDA'), 'NVDA OR "Nvidia"');
+        assert.equal(buildTickerSearchQuery('$tsla'), 'TSLA OR "Tesla"');
+        assert.equal(getCompanyByTicker('NVDA')?.name, 'Nvidia Corp.');
+    });
+
+    it('falls back to the symbol alone when unknown', () => {
+        assert.equal(buildTickerSearchQuery('ZZZZ'), 'ZZZZ');
+    });
+});
 
 describe('detectCompanies', () => {
     it('finds companies by name and returns their details', () => {
