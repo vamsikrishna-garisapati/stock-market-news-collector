@@ -2,7 +2,7 @@
   "actorSpecification": 1,
   "name": "stock-market-news-collector",
   "title": "Stock Market News Scraper",
-  "description": "Get stock market news as JSON from RSS and Google News. Filter by ticker, add sentiment and event tags, schedule only-new alerts for Slack or Zapier. US, India, and crypto presets — MarketWatch, CNBC, Yahoo Finance. Export CSV/Excel or use the API. 50 headlines ≈ $0.10 (+ start fee). No login.",
+  "description": "Collect structured stock market and company news for AI agents, dashboards, alerts, and RAG. Choose US, global, India, crypto, or custom RSS presets, or search Google News by company/topic/country. Filter by ticker and sentiment/event type, return only newly seen articles, and optionally extract readable full text. Returns normalized JSON dataset items plus an OUTPUT run summary.",
   "version": "0.5",
   "buildTag": "latest",
   "categories": ["NEWS", "FINANCE"],

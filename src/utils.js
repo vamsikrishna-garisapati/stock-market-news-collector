@@ -1,5 +1,7 @@
 import striptags from 'striptags';
 import { decode } from 'html-entities';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
 
 export const DEFAULT_INCLUDE_KEYWORDS = [
     'stock', 'stocks', 'market', 'markets', 'equity', 'equities', 'shares',
@@ -7,17 +9,13 @@ export const DEFAULT_INCLUDE_KEYWORDS = [
 ];
 
 export const TICKER_FALSE_POSITIVES = new Set([
-    // Common English words / generic abbreviations
     'A', 'AI', 'AM', 'AN', 'API', 'ARE', 'AS', 'AT', 'BE', 'BIG', 'CAN', 'CEO', 'CO',
     'DAY', 'DO', 'ETF', 'EU', 'FDA', 'FOR', 'GDP', 'GO', 'HAS', 'HE', 'HER', 'HIS',
     'IF', 'IN', 'IPO', 'IS', 'IT', 'ITS', 'LOW', 'NEW', 'NO', 'NOT', 'OF', 'ON',
     'OR', 'OUR', 'OUT', 'PM', 'SO', 'THE', 'TO', 'UK', 'UP', 'US', 'USD', 'VS', 'WE',
-    // Indian regulatory bodies, exchanges, and financial acronyms (not tickers)
     'RBI', 'NSE', 'BSE', 'SEBI', 'NIFTY', 'GST', 'UPI', 'FPI', 'FDI', 'FII',
     'PAT', 'EPS', 'YOY', 'QOQ', 'NII', 'NPA', 'ROE', 'ROA', 'EBIT', 'EBITDA',
-    // Global macro / central bank acronyms (not tickers)
     'CPI', 'PPI', 'IMF', 'WTO', 'BOE', 'ECB', 'PCE', 'PMI', 'PBoC',
-    // Currency codes that frequently appear in Indian and global finance text
     'INR', 'CAD', 'AUD', 'CHF', 'JPY', 'GBP', 'EUR',
 ]);
 
@@ -25,14 +23,116 @@ export const MAX_CUSTOM_FEEDS = 20;
 export const MAX_TICKER_FEEDS = 20;
 export const MAX_SEARCH_QUERIES = 10;
 export const MAX_HEADLINE_LENGTH = 500;
-
-/** Appended to Google News queries to cut shopping/deal clutter (finance headlines stay). */
 export const GOOGLE_NEWS_SHOPPING_EXCLUSIONS = '-shopping -"gift guide" -coupon -"percent off" -"flash sale" -"black friday" -"cyber monday"';
 
 const TICKER_PATTERN = /^[A-Z0-9][A-Z0-9.\-^=]{0,14}$/;
 const LANGUAGE_PATTERN = /^[a-z]{2}$/;
 const COUNTRY_PATTERN = /^[A-Z]{2}$/;
 const TRACKING_PARAMS = new Set(['fbclid', 'gclid', 'mc_cid', 'mc_eid', '.tsrc']);
+
+function ipv4Parts(address) {
+    if (isIP(address) !== 4) return null;
+    return address.split('.').map((part) => Number(part));
+}
+
+function inIpv4Cidr(address, first, second, third, fourth, prefixLength) {
+    const parts = ipv4Parts(address);
+    if (!parts) return false;
+    const value = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3];
+    const network = (first << 24) | (second << 16) | (third << 8) | fourth;
+    const bits = prefixLength === 0 ? 0 : (0xffffffff << (32 - prefixLength)) >>> 0;
+    return ((value >>> 0) & bits) === ((network >>> 0) & bits);
+}
+
+export function isPrivateOrReservedIp(address) {
+    if (!address || typeof address !== 'string') return true;
+
+    const normalized = address.toLowerCase().trim();
+    if (isIP(normalized) === 4) {
+        return inIpv4Cidr(normalized, 0, 0, 0, 0, 8)
+            || inIpv4Cidr(normalized, 10, 0, 0, 0, 8)
+            || inIpv4Cidr(normalized, 100, 64, 0, 0, 10)
+            || inIpv4Cidr(normalized, 127, 0, 0, 0, 8)
+            || inIpv4Cidr(normalized, 169, 254, 0, 0, 16)
+            || inIpv4Cidr(normalized, 172, 16, 0, 0, 12)
+            || inIpv4Cidr(normalized, 192, 0, 0, 0, 24)
+            || inIpv4Cidr(normalized, 192, 0, 2, 0, 24)
+            || inIpv4Cidr(normalized, 192, 168, 0, 0, 16)
+            || inIpv4Cidr(normalized, 198, 18, 0, 0, 15)
+            || inIpv4Cidr(normalized, 198, 51, 100, 0, 24)
+            || inIpv4Cidr(normalized, 203, 0, 113, 0, 24)
+            || inIpv4Cidr(normalized, 224, 0, 0, 0, 4)
+            || inIpv4Cidr(normalized, 240, 0, 0, 0, 4);
+    }
+
+    if (isIP(normalized) === 6) {
+        if (normalized === '::' || normalized === '::1') return true;
+        if (normalized.startsWith('::ffff:')) {
+            const ipv4 = normalized.slice('::ffff:'.length);
+            if (ipv4.includes('.') && isIP(ipv4) === 4) return isPrivateOrReservedIp(ipv4);
+        }
+        return normalized.startsWith('fc')
+            || normalized.startsWith('fd')
+            || /^fe[89ab]/i.test(normalized)
+            || /^ff/i.test(normalized);
+    }
+
+    return true;
+}
+
+export async function assertPublicHttpUrl(url, { lookupImpl = lookup } = {}) {
+    if (!isValidHttpUrl(url)) throw new Error('URL must use http or https');
+
+    const parsed = new URL(url);
+    if (parsed.username || parsed.password) throw new Error('URL credentials are not allowed');
+
+    const literalIp = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (isIP(literalIp)) {
+        if (isPrivateOrReservedIp(literalIp)) throw new Error('Private or reserved IP addresses are not allowed');
+        return parsed.toString();
+    }
+
+    const addresses = await lookupImpl(parsed.hostname, { all: true, verbatim: true });
+    if (!addresses?.length) throw new Error('URL hostname did not resolve');
+    if (addresses.some(({ address }) => isPrivateOrReservedIp(address))) {
+        throw new Error('URL resolves to a private or reserved IP address');
+    }
+
+    return parsed.toString();
+}
+
+export async function safeFetchText(url, {
+    timeoutMs = 15_000,
+    headers = {},
+    maxRedirects = 5,
+    fetchImpl = globalThis.fetch,
+    lookupImpl = lookup,
+} = {}) {
+    let currentUrl = url;
+
+    for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
+        await assertPublicHttpUrl(currentUrl, { lookupImpl });
+        const response = await fetchImpl(currentUrl, {
+            method: 'GET',
+            headers,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(timeoutMs),
+        });
+
+        if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.get('location');
+            if (!location) throw new Error(`HTTP ${response.status} redirect without a location header`);
+            currentUrl = new URL(location, currentUrl).toString();
+            if (redirectCount === maxRedirects) throw new Error('Too many redirects');
+            continue;
+        }
+
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return { response, text: await response.text(), url: currentUrl };
+    }
+
+    throw new Error('Too many redirects');
+}
 
 export function cleanText(value = '') {
     return decode(striptags(String(value)))
@@ -251,6 +351,7 @@ export async function resolvePublisherUrls(articles, {
             const publisher = await resolveGoogleNewsPublisherUrl(original, { timeoutMs, userAgent, fetchImpl });
             if (publisher && publisher !== original) {
                 article.articleLink = publisher;
+                article.dedupeKey = publisher;
                 resolved += 1;
             } else {
                 failed += 1;
@@ -481,18 +582,13 @@ export function stripPublisherSuffix(headline, publisher) {
     return headline.endsWith(suffix) ? headline.slice(0, -suffix.length).trim() : headline;
 }
 
-/**
- * The default finance keywords apply only when the preset opts in and the user
- * set no tickers, companies, or search queries; an explicit array (including [])
- * is always respected.
- */
 export function resolveIncludeKeywords({ includeKeywords, tickers, companies, searchQueries, useDefaultKeywords = true }) {
     if (Array.isArray(includeKeywords)) return { keywords: includeKeywords, warning: null };
 
     const hasTargetedInput = Boolean(tickers?.length || companies?.length || searchQueries?.length);
     const keywords = useDefaultKeywords && !hasTargetedInput ? DEFAULT_INCLUDE_KEYWORDS : [];
 
-    if (includeKeywords != null) {
+    if (includeKeywords !== null && includeKeywords !== undefined) {
         return { keywords, warning: 'includeKeywords must be an array — ignoring it.' };
     }
 
@@ -505,17 +601,14 @@ export function matchesCompanyFilter(searchable, companies) {
     return companies.some((company) => lower.includes(String(company).toLowerCase()));
 }
 
-/** Fields required by the Actor dataset schema — always kept when projecting. */
 export const DATASET_REQUIRED_FIELDS = Object.freeze(['headline', 'articleLink', 'source', 'fetchedAt']);
 
-/** Restrict dataset rows to the requested fields. Empty/omitted fields = identity. */
 export function projectOutputFields(articles, fields) {
     if (!Array.isArray(fields) || !fields.length) return articles;
     const keys = [...new Set([
         ...DATASET_REQUIRED_FIELDS,
         ...fields.map(String).filter(Boolean),
     ])];
-    if (!keys.length) return articles;
 
     return articles.map((article) => {
         const row = {};
@@ -526,10 +619,6 @@ export function projectOutputFields(articles, fields) {
     });
 }
 
-/**
- * Keep articles that match enrichment filters. Empty/omitted filters are no-ops.
- * Missing sentimentScore is treated as 0 when a sentiment bound is set.
- */
 export function applyEnrichmentFilters(articles, {
     filterEventTypes = [],
     minSentimentScore = null,
@@ -537,8 +626,8 @@ export function applyEnrichmentFilters(articles, {
 } = {}) {
     const eventTypes = Array.isArray(filterEventTypes) ? filterEventTypes.filter(Boolean) : [];
     const hasEventFilter = eventTypes.length > 0;
-    const hasMin = minSentimentScore != null && Number.isFinite(Number(minSentimentScore));
-    const hasMax = maxSentimentScore != null && Number.isFinite(Number(maxSentimentScore));
+    const hasMin = minSentimentScore !== null && minSentimentScore !== undefined && Number.isFinite(Number(minSentimentScore));
+    const hasMax = maxSentimentScore !== null && maxSentimentScore !== undefined && Number.isFinite(Number(maxSentimentScore));
     if (!hasEventFilter && !hasMin && !hasMax) return articles;
 
     const min = hasMin ? Number(minSentimentScore) : null;
@@ -583,10 +672,64 @@ export function normalizeFilterEventTypes(raw, allowedIds) {
     return { types, unknown };
 }
 
+export function normalizeFeedEntry(feed) {
+    if (typeof feed === 'string') return { name: null, url: feed };
+
+    if (feed && typeof feed === 'object' && typeof feed.url === 'string') {
+        return {
+            name: typeof feed.name === 'string' ? feed.name : null,
+            url: feed.url,
+        };
+    }
+
+    return null;
+}
+
+export function validateCustomFeeds(rawFeeds) {
+    const valid = [];
+    const skipped = [];
+
+    for (const feed of rawFeeds.slice(0, MAX_CUSTOM_FEEDS)) {
+        const normalized = normalizeFeedEntry(feed);
+        if (!normalized) {
+            skipped.push({ feed, reason: 'invalid feed entry' });
+            continue;
+        }
+
+        if (!isValidHttpUrl(normalized.url)) {
+            skipped.push({ feed: normalized.url, reason: 'URL must use http or https' });
+            continue;
+        }
+
+        try {
+            const hostname = new URL(normalized.url).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+            if (hostname === 'localhost' || hostname.endsWith('.localhost')
+                || (isIP(hostname) && isPrivateOrReservedIp(hostname))) {
+                skipped.push({ feed: normalized.url, reason: 'private, local, or reserved hosts are not allowed' });
+                continue;
+            }
+        } catch {
+            skipped.push({ feed: normalized.url, reason: 'invalid URL' });
+            continue;
+        }
+
+        valid.push(normalized);
+    }
+
+    if (rawFeeds.length > MAX_CUSTOM_FEEDS) {
+        skipped.push({
+            feed: null,
+            reason: `Only the first ${MAX_CUSTOM_FEEDS} custom feeds are used`,
+        });
+    }
+
+    return { valid, skipped };
+}
+
 export function enrichmentFiltersActive({ filterEventTypes, minSentimentScore, maxSentimentScore }) {
     const hasEvents = Array.isArray(filterEventTypes) && filterEventTypes.length > 0;
-    const hasMin = minSentimentScore != null && Number.isFinite(Number(minSentimentScore));
-    const hasMax = maxSentimentScore != null && Number.isFinite(Number(maxSentimentScore));
+    const hasMin = minSentimentScore !== null && minSentimentScore !== undefined && Number.isFinite(Number(minSentimentScore));
+    const hasMax = maxSentimentScore !== null && maxSentimentScore !== undefined && Number.isFinite(Number(maxSentimentScore));
     return hasEvents || hasMin || hasMax;
 }
 
@@ -619,48 +762,4 @@ export function buildStatusMessage({ itemCount, feedsRequested, failures, runSta
     }
 
     return parts.join(' ');
-}
-
-export function normalizeFeedEntry(feed) {
-    if (typeof feed === 'string') {
-        return { name: null, url: feed };
-    }
-
-    if (feed && typeof feed === 'object' && typeof feed.url === 'string') {
-        return {
-            name: typeof feed.name === 'string' ? feed.name : null,
-            url: feed.url,
-        };
-    }
-
-    return null;
-}
-
-export function validateCustomFeeds(rawFeeds) {
-    const valid = [];
-    const skipped = [];
-
-    for (const feed of rawFeeds.slice(0, MAX_CUSTOM_FEEDS)) {
-        const normalized = normalizeFeedEntry(feed);
-        if (!normalized) {
-            skipped.push({ feed, reason: 'invalid feed entry' });
-            continue;
-        }
-
-        if (!isValidHttpUrl(normalized.url)) {
-            skipped.push({ feed: normalized.url, reason: 'URL must use http or https' });
-            continue;
-        }
-
-        valid.push(normalized);
-    }
-
-    if (rawFeeds.length > MAX_CUSTOM_FEEDS) {
-        skipped.push({
-            feed: null,
-            reason: `Only the first ${MAX_CUSTOM_FEEDS} custom feeds are used`,
-        });
-    }
-
-    return { valid, skipped };
 }

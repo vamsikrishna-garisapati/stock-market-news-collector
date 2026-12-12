@@ -29,6 +29,9 @@ import {
     shouldAppendShoppingExclusions,
     stripPublisherSuffix,
     validateCustomFeeds,
+    assertPublicHttpUrl,
+    isPrivateOrReservedIp,
+    safeFetchText,
 } from '../src/utils.js';
 
 describe('cleanText', () => {
@@ -383,6 +386,19 @@ describe('validateCustomFeeds', () => {
         assert.equal(valid.length, 20);
         assert.ok(skipped.some((s) => s.reason.includes('20')));
     });
+
+    it('skips localhost and private literal hosts', () => {
+        const { valid, skipped } = validateCustomFeeds([
+            'http://localhost/feed.xml',
+            'http://127.0.0.1/feed.xml',
+            'http://10.0.0.20/feed.xml',
+            'http://[::1]/feed.xml',
+            'https://example.com/feed.xml',
+        ]);
+        assert.equal(valid.length, 1);
+        assert.equal(skipped.length, 4);
+        assert.ok(skipped.every((entry) => /private|local|reserved/i.test(entry.reason)));
+    });
 });
 
 describe('applyEnrichmentFilters', () => {
@@ -465,5 +481,57 @@ describe('projectOutputFields', () => {
             tickers: ['AAPL'],
             sentimentLabel: 'positive',
         }]);
+    });
+});
+
+describe('SSRF protection', () => {
+    it('blocks loopback, private, link-local, and reserved IPv4 addresses', () => {
+        for (const address of ['127.0.0.1', '10.0.0.1', '172.16.0.1', '192.168.1.1', '169.254.169.254', '100.64.0.1', '224.0.0.1']) {
+            assert.equal(isPrivateOrReservedIp(address), true, address);
+        }
+        assert.equal(isPrivateOrReservedIp('8.8.8.8'), false);
+    });
+
+    it('blocks localhost literals and IPv6 private addresses', () => {
+        assert.equal(isPrivateOrReservedIp('::1'), true);
+        assert.equal(isPrivateOrReservedIp('fc00::1'), true);
+        assert.equal(isPrivateOrReservedIp('fe80::1'), true);
+        assert.equal(isPrivateOrReservedIp('2001:4860:4860::8888'), false);
+    });
+
+    it('rejects hostnames that resolve to a private address', async () => {
+        await assert.rejects(
+            assertPublicHttpUrl('https://internal.example/rss', {
+                lookupImpl: async () => [{ address: '10.0.0.20', family: 4 }],
+            }),
+            /private or reserved/i,
+        );
+    });
+
+    it('allows public DNS results', async () => {
+        await assert.doesNotReject(assertPublicHttpUrl('https://example.com/rss', {
+            lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+        }));
+    });
+
+    it('rejects redirects to private addresses', async () => {
+        await assert.rejects(safeFetchText('https://public.example/rss', {
+            lookupImpl: async (hostname) => [{ address: hostname === 'public.example' ? '93.184.216.34' : '127.0.0.1', family: 4 }],
+            fetchImpl: async () => new Response(null, {
+                status: 302,
+                headers: { location: 'http://127.0.0.1/admin' },
+            }),
+        }), /private or reserved/i);
+    });
+
+    it('returns text for public URLs', async () => {
+        const result = await safeFetchText('https://example.com/rss', {
+            lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+            fetchImpl: async () => new Response('<rss />', {
+                status: 200,
+                headers: { 'content-type': 'application/rss+xml' },
+            }),
+        });
+        assert.equal(result.text, '<rss />');
     });
 });

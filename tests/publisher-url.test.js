@@ -92,7 +92,7 @@ describe('resolvePublisherUrls', () => {
         ];
 
         let postCount = 0;
-        const fetchImpl = async (url, init = {}) => {
+        const fetchImpl = async (url) => {
             if (String(url).includes('batchexecute')) {
                 postCount += 1;
                 // Fail the second resolve to exercise fallback.
@@ -113,6 +113,7 @@ describe('resolvePublisherUrls', () => {
         const stats = await resolvePublisherUrls(articles, { fetchImpl, concurrency: 1 });
         assert.deepEqual(stats, { attempted: 2, resolved: 1, failed: 1 });
         assert.equal(articles[0].articleLink, PUBLISHER_URL);
+        assert.equal(articles[0].dedupeKey, PUBLISHER_URL);
         assert.equal(articles[1].articleLink, 'https://www.cnbc.com/story.html');
         assert.equal(articles[2].articleLink, `https://news.google.com/articles/${GNEWS_ID}`);
     });

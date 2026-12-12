@@ -1,9 +1,36 @@
+# Dependencies
 node_modules/
+
+# Local and runtime storage
 storage/
-.DS_Store
+
+# Test, coverage, and analysis output
+coverage/
+.sonar/
+.scannerwork/
+.nyc_output/
+
+# Package manager and lint caches
+.pnpm-store/
+.eslintcache
+
+# Environment and secrets
 .env
 .env.*
+!.env.example
+
+# Logs
 *.log
-.cursor
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Editor and OS files
+.DS_Store
+.cursor/
+.vscode/
+
+# Generated documentation and planning assets
 marketing/
 docs/

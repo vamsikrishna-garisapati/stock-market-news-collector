@@ -25,22 +25,35 @@ const results = await Promise.all(feeds.map(async (feed) => {
 
         return { label, url: feed.url, items: parsed.items.length, ageHours, problem };
     } catch (error) {
-        return { label, url: feed.url, items: 0, ageHours: null, problem: error.message };
+        const isKnownFallback429 = /\b429\b|too many requests|rate.?limit/i.test(error.message)
+            && (label.startsWith('CoinDesk') || label.startsWith('Yahoo Finance'));
+        return {
+            label,
+            url: feed.url,
+            items: 0,
+            ageHours: null,
+            problem: error.message,
+            fallbackAvailable: isKnownFallback429,
+        };
     }
 }));
 
 for (const result of results) {
     const age = result.ageHours === null ? '-' : `${result.ageHours.toFixed(1)}h`;
-    const status = result.problem ? `FAIL  ${result.problem}` : 'OK';
+    const status = result.fallbackAvailable ? `WARN fallback available: ${result.problem}` : result.problem ? `FAIL  ${result.problem}` : 'OK';
     console.log(`${status.padEnd(40)} ${String(result.items).padStart(3)} items  newest ${age.padStart(7)}  ${result.label}`);
 }
 
-const failed = results.filter((result) => result.problem);
+const failed = results.filter((result) => result.problem && !result.fallbackAvailable);
 if (failed.length) {
     console.error(`\n${failed.length} of ${results.length} feed(s) unhealthy:`);
     for (const result of failed) console.error(`- ${result.label}: ${result.problem} (${result.url})`);
     process.exit(1);
 }
 
-console.log(`\nAll ${results.length} feeds healthy.`);
+const warnings = results.filter((result) => result.fallbackAvailable);
+if (warnings.length) {
+    console.log(`\n${warnings.length} feed(s) use fallback coverage: ${warnings.map((result) => result.label).join(', ')}`);
+}
+console.log(`\nAll ${results.length} feeds healthy or fallback-covered.`);
 process.exit(0);

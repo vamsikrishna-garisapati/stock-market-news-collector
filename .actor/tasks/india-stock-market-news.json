@@ -2,7 +2,7 @@
   "_comment": "Public task vamsi-krishna/india-stock-market-news (id IDrofqSydCgmolRhx). Sync via apify api PUT actor-tasks/{id}. description <=400; seoTitle <=60; seoDescription <=160; FAQ Q<=120 A<=250. seoKeywords are local-only.",
   "name": "india-stock-market-news",
   "title": "Indian stock market news API | NSE, BSE, Nifty & Sensex",
-  "description": "Indian stock market news API as JSON from Economic Times, Mint, Business Standard, Hindu Business Line, Moneycontrol, and NDTV Profit. Get Nifty/Sensex headlines, NSE/BSE tickers, sentiment, and event tags—no login. Schedule Only new articles for alerts.",
+  "description": "Indian stock market news API as JSON from Economic Times, Mint, Business Standard, Hindu Business Line, and NDTV Profit. Get Nifty/Sensex headlines, NSE/BSE tickers, sentiment, and event tags—no login. Schedule Only new articles for alerts.",
   "input": {
     "feedPreset": "india_markets",
     "hoursBack": 24,
@@ -12,7 +12,7 @@
     "onlyNewArticles": false
   },
   "seoTitle": "Indian stock market news API | NSE & Nifty",
-  "seoDescription": "Free-to-try India stock news API: ET, Mint, Business Standard & Moneycontrol as JSON with NSE/BSE tickers and sentiment. No login.",
+  "seoDescription": "Free-to-try India stock news API: ET, Mint, Business Standard & NDTV Profit as JSON with NSE/BSE tickers and sentiment. No login.",
   "faq": [
     {
       "question": "Is this an Indian stock market news API?",
@@ -20,7 +20,7 @@
     },
     {
       "question": "Which Nifty and Sensex news sources are included?",
-      "answer": "Economic Times, Mint, Business Standard, Hindu Business Line, Moneycontrol, and NDTV Profit via the india_markets preset (up to 100 items, last 24 hours)."
+      "answer": "Economic Times, Mint, Business Standard, Hindu Business Line, and NDTV Profit via the india_markets preset (up to 100 items, last 24 hours)."
     },
     {
       "question": "Do I need to change any input before starting?",

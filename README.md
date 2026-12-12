@@ -51,6 +51,64 @@ Sentiment and event tags are best-effort, rule-based signals — **not investmen
 
 ## 🤖 For AI agents / MCP
 
+### MCP tool description
+
+Use `vamsi-krishna/stock-market-news-collector` for structured stock-market, company, topic, country, or crypto news. It combines curated RSS feeds with Google News search and returns normalized article records for alerts, sentiment analysis, RAG, dashboards, and workflow automation.
+
+**Use this tool when the user asks for:**
+
+- Latest news for US, global, India, or crypto markets
+- News for one or more tickers, companies, topics, countries, or Google News queries
+- Earnings or negative-sentiment headlines
+- Only newly seen articles in scheduled or recurring runs
+- Structured JSON with ticker detection, sentiment, event tags, and optional readable article text
+
+**Do not use this tool for:**
+
+- Real-time prices, tick data, fundamentals, or order books
+- Historical archives beyond the RSS/Google News lookback window
+- Paywalled article bodies (Bloomberg, WSJ, FT, and Barron's are not extracted)
+
+### Recommended MCP inputs
+
+For latest US headlines:
+
+```json
+{"feedPreset":"us_markets","maxItems":50,"hoursBack":72}
+```
+
+For a scheduled watchlist alert:
+
+```json
+{"feedPreset":"us_markets","tickers":["AAPL","NVDA","TSLA"],"onlyNewArticles":true,"hoursBack":24}
+```
+
+For negative earnings news:
+
+```json
+{"feedPreset":"us_markets","tickers":["AAPL"],"onlyNewArticles":true,"filterEventTypes":["earnings"],"maxSentimentScore":-0.1}
+```
+
+For a company, topic, or country search:
+
+```json
+{"feedPreset":"none","searchQueries":["Reliance Industries","Apple OR AAPL"],"searchLanguage":"en","searchCountry":"IN","maxItems":50}
+```
+
+For readable text for RAG:
+
+```json
+{"feedPreset":"none","tickers":["NVDA"],"includeFullText":true,"fullTextMaxChars":10000,"maxItems":20}
+```
+
+### MCP result handling
+
+- Read the default dataset for article records. Primary fields are `headline`, `articleLink`, `source`, `publishedDate`, `summary`, `tickers`, `sentimentLabel`, and `eventTypes`.
+- Read `OUTPUT` from the default key-value store for `runStatus`, `count`, `failures`, `feedStats`, `warnings`, and `spendingLimitReached`.
+- Treat `no_items`, `no_new_items`, `partial`, `all_feeds_failed`, and `error` as outcomes that need interpretation; the Actor may exit successfully unless `failOnAllFeedsFailed` is enabled.
+- Set `onlyNewArticles` only for recurring alert workflows and use a stable `stateKey` when separate schedules must have separate histories.
+- Do not enable `includeFullText` unless article text is needed; it increases runtime and may produce `paywalled`, `unsupported`, `empty`, or `failed` statuses.
+
 This Actor is designed for MCP discovery and agentic runs:
 
 - **Search terms:** stock market news, company news API, ticker news, Google News finance, India stock news, crypto news, financial news sentiment
@@ -248,7 +306,7 @@ curl "https://api.apify.com/v2/key-value-stores/STORE_ID/records/OUTPUT?token=YO
 | `us_markets` (default) | MarketWatch Top Stories, MarketWatch Breaking News, CNBC Investing, Bloomberg Markets | US equities and market headlines |
 | `global_markets` | Bloomberg Markets, CNBC International, MarketWatch Top Stories | Broader coverage (English-language sources) |
 | `earnings` | CNBC Earnings, CNBC Investing, Bloomberg Markets | Earnings and corporate news |
-| `india_markets` | Economic Times, Mint, Business Standard, Hindu Business Line, Moneycontrol, NDTV Profit | Indian equities, Nifty and Sensex |
+| `india_markets` | Economic Times, Mint, Business Standard, Hindu Business Line, NDTV Profit | Indian equities, Nifty and Sensex |
 | `crypto` | CoinDesk, Cointelegraph, Decrypt, The Block | Crypto markets |
 | `none` | Nothing | Use only search queries and ticker feeds |
 | `custom` | Your own RSS URLs | Any region or publisher |

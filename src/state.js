@@ -37,10 +37,10 @@ export function deriveStateKey({
     };
     const eventTypes = [...(filterEventTypes || [])].map(String).filter(Boolean).sort();
     if (eventTypes.length) fingerprint.filterEventTypes = eventTypes;
-    if (minSentimentScore != null && Number.isFinite(Number(minSentimentScore))) {
+    if (minSentimentScore !== null && minSentimentScore !== undefined && Number.isFinite(Number(minSentimentScore))) {
         fingerprint.minSentimentScore = Number(minSentimentScore);
     }
-    if (maxSentimentScore != null && Number.isFinite(Number(maxSentimentScore))) {
+    if (maxSentimentScore !== null && maxSentimentScore !== undefined && Number.isFinite(Number(maxSentimentScore))) {
         fingerprint.maxSentimentScore = Number(maxSentimentScore);
     }
 
@@ -62,8 +62,14 @@ export async function loadSeenArticles(key) {
     return { store, seen };
 }
 
-export async function saveSeenArticles(store, key, seen, newKeys, now = Date.now()) {
+export function mergeSeenArticles(seen, newKeys, now = Date.now()) {
     const updated = { ...seen };
     for (const dedupeKey of newKeys) updated[dedupeKey] = now;
-    await store.setValue(key, { updatedAt: new Date(now).toISOString(), seen: pruneSeen(updated, now) });
+    return pruneSeen(updated, now);
+}
+
+export async function saveSeenArticles(store, key, seen, newKeys, now = Date.now()) {
+    const updatedSeen = mergeSeenArticles(seen, newKeys, now);
+    await store.setValue(key, { updatedAt: new Date(now).toISOString(), seen: updatedSeen });
+    return updatedSeen;
 }

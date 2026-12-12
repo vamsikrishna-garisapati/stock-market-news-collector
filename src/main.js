@@ -32,6 +32,7 @@ import {
     resolveIncludeKeywords,
     resolvePublisherUrls,
     resolveRunStatus,
+    safeFetchText,
     sanitizeHttpUrl,
     stripPublisherSuffix,
     truncate,
@@ -42,7 +43,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_FEED_RETRIES = 1;
 const DEFAULT_FEED_CONCURRENCY = 4;
 /** Gap between Yahoo ticker RSS fetches — parallel hits often return HTTP 429. */
-const TICKER_FEED_GAP_MS = 1_000;
+const TICKER_FEED_GAP_MS = 1_500;
 const DATASET_ITEM_EVENT = 'apify-default-dataset-item';
 
 function parseDate(value) {
@@ -138,7 +139,7 @@ function maxChargeableItems() {
     }
 }
 
-async function parseFeedWithRetries(parser, feed, retries) {
+async function parseFeedWithRetries(parser, feed, retries, timeoutMs) {
     let lastError;
     let attempt = 0;
     // Initial try + configured retries; one bonus try if we see HTTP 429.
@@ -147,7 +148,14 @@ async function parseFeedWithRetries(parser, feed, retries) {
 
     while (attempt < maxAttempts) {
         try {
-            return await parser.parseURL(feed.url);
+            const fetched = await safeFetchText(feed.url, {
+                timeoutMs,
+                headers: {
+                    'User-Agent': USER_AGENT,
+                    'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
+                },
+            });
+            return await parser.parseString(fetched.text);
         } catch (error) {
             lastError = error;
             if (isRateLimitError(error) && !bonusRateLimitRetry) {
@@ -311,6 +319,9 @@ function mergeDuplicate(existing, item) {
     }
 }
 
+let abortSeenState = null;
+let pendingSeenKeys = [];
+
 async function finishRun(summary) {
     await Actor.setValue('OUTPUT', summary);
     await Actor.setStatusMessage(summary.statusMessage);
@@ -321,6 +332,32 @@ async function finishRun(summary) {
         feedsFailed: summary.feedsFailed,
     });
 }
+
+Actor.on('aborting', async () => {
+    log.warning('Run is aborting — persisting only-new-article state for delivered items.');
+
+    if (abortSeenState && pendingSeenKeys.length) {
+        try {
+            await saveSeenArticles(
+                abortSeenState.store,
+                abortSeenState.stateKey,
+                abortSeenState.seen,
+                pendingSeenKeys,
+            );
+            pendingSeenKeys = [];
+        } catch (error) {
+            log.exception(error, 'Failed to persist only-new-article state during abort');
+        }
+    }
+
+    await Actor.setValue('OUTPUT', {
+        runStatus: 'aborted',
+        count: 0,
+        fetchedAt: new Date().toISOString(),
+        statusMessage: 'Run aborted by the platform. Pending only-new-article state was persisted when available.',
+        aborted: true,
+    });
+});
 
 await Actor.main(async () => {
     const fetchedAt = new Date().toISOString();
@@ -348,10 +385,10 @@ await Actor.main(async () => {
             input.filterEventTypes,
             EVENT_TYPE_IDS,
         );
-        const minSentimentScore = input.minSentimentScore == null || input.minSentimentScore === ''
+        const minSentimentScore = input.minSentimentScore === null || input.minSentimentScore === undefined || input.minSentimentScore === ''
             ? null
             : Number(input.minSentimentScore);
-        const maxSentimentScore = input.maxSentimentScore == null || input.maxSentimentScore === ''
+        const maxSentimentScore = input.maxSentimentScore === null || input.maxSentimentScore === undefined || input.maxSentimentScore === ''
             ? null
             : Number(input.maxSentimentScore);
         const finiteMin = Number.isFinite(minSentimentScore) ? minSentimentScore : null;
@@ -417,7 +454,7 @@ await Actor.main(async () => {
         await Actor.setStatusMessage(`Fetching ${feeds.length} feed(s)...`);
 
         const feedResults = await fetchAllFeeds(feeds, async (feed) => {
-            const parsedFeed = await parseFeedWithRetries(parser, feed, feedRetries);
+            const parsedFeed = await parseFeedWithRetries(parser, feed, feedRetries, requestTimeoutMs);
             const items = processFeedItems(parsedFeed, feed, fetchedAt, filters, { enrich, maxItemsPerFeed });
             log.info(`Fetched ${parsedFeed.items?.length || 0} item(s), kept ${items.length} from ${feedLabel(feed) || feed.url}`);
             return { itemCount: parsedFeed.items?.length || 0, items };
@@ -428,6 +465,7 @@ await Actor.main(async () => {
         const feedStats = [];
 
         const yahooTickerFallbacks = [];
+        let coindeskFallbackNeeded = false;
 
         for (let i = 0; i < feedResults.length; i += 1) {
             const feed = feeds[i];
@@ -453,6 +491,9 @@ await Actor.main(async () => {
                 if (feed.ticker && (isRateLimitError(outcome.reason) || /\b429\b|status code 429/i.test(errorMessage))) {
                     const query = buildTickerSearchQuery(feed.ticker);
                     if (query) yahooTickerFallbacks.push({ ticker: feed.ticker, query });
+                }
+                if (feed.name === 'CoinDesk' && (isRateLimitError(outcome.reason) || /\b429\b|status code 429/i.test(errorMessage))) {
+                    coindeskFallbackNeeded = true;
                 }
             }
         }
@@ -482,7 +523,7 @@ await Actor.main(async () => {
             }
 
             const fallbackResults = await fetchAllFeeds(fallbackFeeds, async (feed) => {
-                const parsedFeed = await parseFeedWithRetries(parser, feed, feedRetries);
+                const parsedFeed = await parseFeedWithRetries(parser, feed, feedRetries, requestTimeoutMs);
                 const items = processFeedItems(parsedFeed, feed, fetchedAt, filters, { enrich, maxItemsPerFeed });
                 log.info(`Fallback fetched ${parsedFeed.items?.length || 0} item(s), kept ${items.length} from ${feedLabel(feed)}`);
                 return { itemCount: parsedFeed.items?.length || 0, items };
@@ -511,6 +552,54 @@ await Actor.main(async () => {
                     });
                 }
             }
+        }
+
+        if (coindeskFallbackNeeded) {
+            warn(warnings, 'CoinDesk feed rate-limited; falling back to Google News crypto coverage.');
+            await Actor.setStatusMessage('CoinDesk rate-limited — fetching Google News crypto coverage...');
+
+            const { feeds: coinFallbackFeeds, skipped: coinFallbackSkipped } = buildGoogleNewsFeeds(
+                ['cryptocurrency crypto market'],
+                { language: input.searchLanguage, country: input.searchCountry, hoursBack },
+            );
+            for (const entry of coinFallbackSkipped) {
+                warn(warnings, `CoinDesk Google News fallback skipped "${entry.query}": ${entry.reason}`);
+            }
+
+            const coinFallbackResults = await fetchAllFeeds(coinFallbackFeeds, async (feed) => {
+                const parsedFeed = await parseFeedWithRetries(parser, feed, feedRetries, requestTimeoutMs);
+                const items = processFeedItems(parsedFeed, feed, fetchedAt, filters, { enrich, maxItemsPerFeed });
+                return { itemCount: parsedFeed.items?.length || 0, items };
+            });
+
+            for (let i = 0; i < coinFallbackResults.length; i += 1) {
+                const feed = coinFallbackFeeds[i];
+                const outcome = coinFallbackResults[i];
+                if (outcome.status === 'fulfilled') {
+                    results.push(...outcome.value.items);
+                    feedStats.push({
+                        feed: feed.url,
+                        name: `${feedLabel(feed)} (CoinDesk fallback)`,
+                        status: 'ok',
+                        rawItems: outcome.value.itemCount,
+                        keptItems: outcome.value.items.length,
+                    });
+                } else {
+                    const errorMessage = outcome.reason?.message || String(outcome.reason);
+                    failures.push({ feed: feed.url, name: `${feedLabel(feed)} (CoinDesk fallback)`, error: errorMessage });
+                    feedStats.push({ feed: feed.url, name: `${feedLabel(feed)} (CoinDesk fallback)`, status: 'failed', error: errorMessage });
+                }
+            }
+        }
+
+        let publisherUrlStats = null;
+        if (results.length) {
+            await Actor.setStatusMessage('Resolving publisher URLs before deduplicating...');
+            publisherUrlStats = await resolvePublisherUrls(results, {
+                timeoutMs: requestTimeoutMs,
+                userAgent: USER_AGENT,
+            });
+            if (publisherUrlStats.attempted) log.info('Publisher URL resolve', publisherUrlStats);
         }
 
         const byKey = new Map();
@@ -549,6 +638,7 @@ await Actor.main(async () => {
             });
             const { store, seen } = await loadSeenArticles(stateKey);
             seenState = { store, seen, stateKey };
+            abortSeenState = seenState;
             const before = candidates.length;
             candidates = candidates.filter((item) => !seen[item.dedupeKey]);
             skippedAlreadySeen = before - candidates.length;
@@ -569,18 +659,6 @@ await Actor.main(async () => {
             log.warning(`Output cut to ${chargeableItems} article(s) to stay within your maximum cost per run.`);
         }
 
-        let publisherUrlStats = null;
-        if (output.length) {
-            await Actor.setStatusMessage(`Resolving publisher URLs when possible...`);
-            publisherUrlStats = await resolvePublisherUrls(output, {
-                timeoutMs: requestTimeoutMs,
-                userAgent: USER_AGENT,
-            });
-            if (publisherUrlStats.attempted) {
-                log.info('Publisher URL resolve', publisherUrlStats);
-            }
-        }
-
         let fullTextStats = null;
         if (includeFullText && output.length) {
             await Actor.setStatusMessage(`Fetching full text for ${output.length} article(s)...`);
@@ -592,12 +670,22 @@ await Actor.main(async () => {
         if (Array.isArray(input.outputFields) && input.outputFields.length) {
             log.info(`Projecting dataset to ${[...new Set(input.outputFields.map(String).filter(Boolean))].length} field(s).`);
         }
+        if (seenState && output.length) {
+            pendingSeenKeys = output.map((item) => item.dedupeKey);
+        }
+
         if (toPush.length) {
             await Actor.pushData(toPush);
         }
 
         if (seenState && output.length) {
-            await saveSeenArticles(seenState.store, seenState.stateKey, seenState.seen, output.map((item) => item.dedupeKey));
+            seenState.seen = await saveSeenArticles(
+                seenState.store,
+                seenState.stateKey,
+                seenState.seen,
+                pendingSeenKeys,
+            );
+            pendingSeenKeys = [];
         }
 
         const feedsSucceeded = feedStats.filter((s) => s.status === 'ok').length;

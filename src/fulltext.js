@@ -1,6 +1,7 @@
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
 import { USER_AGENT } from './feeds.js';
+import { safeFetchText } from './utils.js';
 
 const PAYWALLED_HOSTS = ['bloomberg.com', 'wsj.com', 'ft.com', 'barrons.com', 'economist.com'];
 // Unresolved Google News wrappers only — main.js resolves articleLink to the publisher when possible.
@@ -41,16 +42,14 @@ async function fetchOne(url, { timeoutMs, maxChars }) {
     if (skipReason) return { fullText: null, fullTextStatus: skipReason };
 
     try {
-        const response = await fetch(url, {
+        const fetched = await safeFetchText(url, {
             headers: { 'User-Agent': USER_AGENT, 'Accept': 'text/html,application/xhtml+xml' },
-            redirect: 'follow',
-            signal: AbortSignal.timeout(timeoutMs),
+            timeoutMs,
         });
-        const contentType = response.headers.get('content-type') || '';
-        if (!response.ok) return { fullText: null, fullTextStatus: 'failed', fullTextError: `HTTP ${response.status}` };
+        const contentType = fetched.response.headers.get('content-type') || '';
         if (!contentType.includes('html')) return { fullText: null, fullTextStatus: 'unsupported' };
 
-        const html = await response.text();
+        const html = fetched.text;
         if (html.length > MAX_HTML_BYTES) return { fullText: null, fullTextStatus: 'failed', fullTextError: 'page too large' };
 
         const text = extractReadableText(html);

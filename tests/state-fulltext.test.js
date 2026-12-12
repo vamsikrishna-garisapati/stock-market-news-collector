@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { deriveStateKey, pruneSeen } from '../src/state.js';
+import { deriveStateKey, mergeSeenArticles, pruneSeen } from '../src/state.js';
 import { extractReadableText, fullTextSkipReason } from '../src/fulltext.js';
 
 const baseConfig = {
@@ -57,6 +57,22 @@ describe('pruneSeen', () => {
         const day = 24 * 60 * 60 * 1000;
         const pruned = pruneSeen({ fresh: now - day, old: now - 30 * day }, now);
         assert.deepEqual(Object.keys(pruned), ['fresh']);
+    });
+});
+
+describe('mergeSeenArticles', () => {
+    it('adds new keys and preserves recent entries', () => {
+        const now = Date.parse('2026-12-12T00:00:00Z');
+        const merged = mergeSeenArticles({ existing: now - 1000 }, ['new-1', 'new-2'], now);
+        assert.equal(merged.existing, now - 1000);
+        assert.equal(merged['new-1'], now);
+        assert.equal(merged['new-2'], now);
+    });
+
+    it('prunes expired entries while merging', () => {
+        const now = Date.parse('2026-12-12T00:00:00Z');
+        const merged = mergeSeenArticles({ old: now - 30 * 24 * 60 * 60 * 1000 }, ['new'], now);
+        assert.deepEqual(Object.keys(merged), ['new']);
     });
 });
 
