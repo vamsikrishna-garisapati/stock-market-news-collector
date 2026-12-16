@@ -1,4 +1,10 @@
 import Parser from 'rss-parser';
+import { log } from 'apify';
+import { feedRetryDelayMs, isRateLimitError, mapPool, safeFetchText } from './utils.js';
+
+const DEFAULT_FEED_CONCURRENCY = 4;
+const TICKER_FEED_GAP_MS = 1_500;
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Browser-like UA: some publishers (e.g. Business Standard) return 403 for bot UAs.
 export const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -86,4 +92,100 @@ export function createParser(timeoutMs) {
             ],
         },
     });
+}
+
+export function createYahooRateLimitCircuit() {
+    let consecutiveRateLimits = 0;
+    let open = false;
+    return {
+        isOpen: () => open,
+        recordSuccess: () => { consecutiveRateLimits = 0; },
+        recordFailure(error) {
+            consecutiveRateLimits = isRateLimitError(error) ? consecutiveRateLimits + 1 : 0;
+            if (consecutiveRateLimits >= 2) open = true;
+            return open;
+        },
+    };
+}
+
+export async function parseFeedWithRetries(parser, feed, retries, timeoutMs, {
+    onFailure = () => false,
+    onSuccess = () => {},
+    fetchText = safeFetchText,
+    sleep = delay,
+} = {}) {
+    let lastError;
+    let attempt = 0;
+    let maxAttempts = Math.max(0, Number(retries) || 0) + 1;
+    let bonusRateLimitRetry = false;
+
+    while (attempt < maxAttempts) {
+        try {
+            const fetched = await fetchText(feed.url, {
+                timeoutMs,
+                headers: {
+                    'User-Agent': USER_AGENT,
+                    'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
+                },
+            });
+            const parsed = await parser.parseString(fetched.text);
+            onSuccess();
+            return parsed;
+        } catch (error) {
+            lastError = error;
+            if (isRateLimitError(error) && !bonusRateLimitRetry) {
+                bonusRateLimitRetry = true;
+                maxAttempts += 1;
+            }
+            log.warning(`Feed failed: ${feed.url}. Attempt ${attempt + 1}/${maxAttempts}. ${error.message}`);
+            attempt += 1;
+            if (onFailure(error) || attempt >= maxAttempts) break;
+            await sleep(feedRetryDelayMs(attempt - 1, error));
+        }
+    }
+
+    throw lastError;
+}
+
+export async function fetchAllFeeds(feeds, fetchOne, {
+    shouldSkipTickerFeed = () => false,
+    sleep = delay,
+} = {}) {
+    const results = new Array(feeds.length);
+    const otherIndexes = [];
+    const tickerIndexes = [];
+
+    for (let i = 0; i < feeds.length; i += 1) {
+        if (feeds[i].ticker) tickerIndexes.push(i);
+        else otherIndexes.push(i);
+    }
+
+    const otherResults = await mapPool(
+        otherIndexes,
+        DEFAULT_FEED_CONCURRENCY,
+        async (index) => fetchOne(feeds[index]),
+    );
+    for (let i = 0; i < otherIndexes.length; i += 1) {
+        results[otherIndexes[i]] = otherResults[i];
+    }
+
+    for (let i = 0; i < tickerIndexes.length; i += 1) {
+        const index = tickerIndexes[i];
+        if (shouldSkipTickerFeed(feeds[index])) {
+            const reason = new Error('Skipped Yahoo ticker feed after repeated HTTP 429 responses from Yahoo');
+            reason.skippedDueToRateLimit = true;
+            results[index] = { status: 'rejected', reason };
+            continue;
+        }
+        try {
+            results[index] = { status: 'fulfilled', value: await fetchOne(feeds[index]) };
+        } catch (reason) {
+            results[index] = { status: 'rejected', reason };
+        }
+        if (i < tickerIndexes.length - 1 && !shouldSkipTickerFeed(feeds[tickerIndexes[i + 1]])) {
+            await sleep(TICKER_FEED_GAP_MS);
+        }
+    }
+
+    return results;
 }

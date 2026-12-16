@@ -401,7 +401,7 @@ Yes. Use the `india_markets` preset, or Google News `searchQueries` with `search
 
 ### Why do Google News results link to news.google.com?
 
-Google News RSS starts as redirect links. The Actor resolves `articleLink` to the publisher URL when possible (best-effort, no browser); on failure it keeps the Google News redirect. `source` is always the publisher name. Full text still skips unresolved `news.google.com` links.
+Google News RSS starts as redirect links. The Actor spends up to 30 seconds resolving `articleLink` to publisher URLs (best-effort, no browser); links not resolved in time remain Google News redirects. `OUTPUT.publisherUrlStats` reports attempts, failures, skipped links, and whether the budget expired. The Actor remembers both known link forms for `onlyNewArticles`, although older history containing only a publisher URL cannot identify an unresolved redirect until it resolves again. `source` is always the publisher name. Full text still skips unresolved `news.google.com` links.
 
 ### How do I get all articles without keyword filtering?
 
@@ -413,7 +413,7 @@ Usually an explicit `includeKeywords` list, a short `hoursBack` window, or `only
 
 ### Why did Yahoo ticker feeds fail with 429?
 
-Yahoo’s ticker RSS often works in a normal browser but returns **HTTP 429** from cloud/datacenter IPs (including Apify). The Actor fetches ticker feeds one at a time with backoff, and if Yahoo still rate-limits, it **automatically falls back to Google News** for that symbol (`NVDA OR "Nvidia"`, etc.). Check `OUTPUT.feedStats` for `(Yahoo fallback)` rows. You can also set `useTickerFeeds: false` and use `searchQueries` only. Raise `maxItems` (and your run spending limit) if the dataset was cut short.
+Yahoo’s ticker RSS often works in a normal browser but returns **HTTP 429** from cloud/datacenter IPs (including Apify). The Actor fetches ticker feeds one at a time with backoff. After two consecutive Yahoo rate-limit responses, it stops trying Yahoo for the rest of that run and **falls back to Google News** for the affected and remaining tickers (`NVDA OR "Nvidia"`, etc.). Skipped Yahoo feeds are recorded as failed with a skip reason in `OUTPUT.feedStats` and `OUTPUT.failures`; check for `(Yahoo fallback)` rows to see fallback results. You can also set `useTickerFeeds: false` and use `searchQueries` only. Raise `maxItems` (and your run spending limit) if the dataset was cut short.
 
 ### Why do Google News results include shopping or off-topic hits?
 

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Actor } from 'apify';
+import { articleDedupeKeys } from './utils.js';
 
 export const STATE_STORE_NAME = 'stock-market-news-state';
 const SEEN_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
@@ -60,6 +61,23 @@ export async function loadSeenArticles(key) {
     const record = await store.getValue(key);
     const seen = record && typeof record.seen === 'object' ? record.seen : {};
     return { store, seen };
+}
+
+export function filterSeenArticles(articles, seen) {
+    let aliasesAdded = false;
+    const candidates = articles.filter((article) => {
+        const keys = articleDedupeKeys(article);
+        const seenAt = keys.map((key) => seen[key]).find(Boolean);
+        if (!seenAt) return true;
+        for (const key of keys) {
+            if (!seen[key]) {
+                seen[key] = seenAt;
+                aliasesAdded = true;
+            }
+        }
+        return false;
+    });
+    return { candidates, aliasesAdded };
 }
 
 export function mergeSeenArticles(seen, newKeys, now = Date.now()) {

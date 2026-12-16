@@ -6,12 +6,22 @@ import {
     detectCompanies,
     scoreSentiment,
 } from './enrich.js';
-import { DEFAULT_PRESET, FEED_PRESETS, USER_AGENT, createParser } from './feeds.js';
+import {
+    DEFAULT_PRESET,
+    FEED_PRESETS,
+    USER_AGENT,
+    createParser,
+    createYahooRateLimitCircuit,
+    fetchAllFeeds,
+    parseFeedWithRetries,
+} from './feeds.js';
 import { addFullText } from './fulltext.js';
-import { deriveStateKey, loadSeenArticles, saveSeenArticles } from './state.js';
+import { deriveStateKey, filterSeenArticles, loadSeenArticles, saveSeenArticles } from './state.js';
 import {
     MAX_HEADLINE_LENGTH,
+    MAX_TICKER_FEEDS,
     applyEnrichmentFilters,
+    articleDedupeKeys,
     articleSearchText,
     buildGoogleNewsFeeds,
     buildStatusMessage,
@@ -20,11 +30,10 @@ import {
     cleanText,
     containsAnyKeyword,
     containsExcludedKeyword,
+    deduplicateArticles,
     detectTickers,
     enrichmentFiltersActive,
-    feedRetryDelayMs,
     isRateLimitError,
-    mapPool,
     matchesCompanyFilter,
     matchesTickerFilter,
     normalizeFilterEventTypes,
@@ -32,7 +41,6 @@ import {
     resolveIncludeKeywords,
     resolvePublisherUrls,
     resolveRunStatus,
-    safeFetchText,
     sanitizeHttpUrl,
     stripPublisherSuffix,
     truncate,
@@ -41,9 +49,6 @@ import {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_FEED_RETRIES = 1;
-const DEFAULT_FEED_CONCURRENCY = 4;
-/** Gap between Yahoo ticker RSS fetches — parallel hits often return HTTP 429. */
-const TICKER_FEED_GAP_MS = 1_500;
 const DATASET_ITEM_EVENT = 'apify-default-dataset-item';
 
 function parseDate(value) {
@@ -137,74 +142,6 @@ function maxChargeableItems() {
     } catch {
         return Infinity;
     }
-}
-
-async function parseFeedWithRetries(parser, feed, retries, timeoutMs) {
-    let lastError;
-    let attempt = 0;
-    // Initial try + configured retries; one bonus try if we see HTTP 429.
-    let maxAttempts = Math.max(0, Number(retries) || 0) + 1;
-    let bonusRateLimitRetry = false;
-
-    while (attempt < maxAttempts) {
-        try {
-            const fetched = await safeFetchText(feed.url, {
-                timeoutMs,
-                headers: {
-                    'User-Agent': USER_AGENT,
-                    'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
-                },
-            });
-            return await parser.parseString(fetched.text);
-        } catch (error) {
-            lastError = error;
-            if (isRateLimitError(error) && !bonusRateLimitRetry) {
-                bonusRateLimitRetry = true;
-                maxAttempts += 1;
-            }
-            log.warning(`Feed failed: ${feed.url}. Attempt ${attempt + 1}/${maxAttempts}. ${error.message}`);
-            attempt += 1;
-            if (attempt >= maxAttempts) break;
-            const delayMs = feedRetryDelayMs(attempt - 1, error);
-            await new Promise((resolve) => setTimeout(resolve, delayMs));
-        }
-    }
-
-    throw lastError;
-}
-
-async function fetchAllFeeds(feeds, fetchOne) {
-    const results = new Array(feeds.length);
-    const otherIndexes = [];
-    const tickerIndexes = [];
-
-    for (let i = 0; i < feeds.length; i += 1) {
-        if (feeds[i].ticker) tickerIndexes.push(i);
-        else otherIndexes.push(i);
-    }
-
-    const otherResults = await mapPool(
-        otherIndexes,
-        DEFAULT_FEED_CONCURRENCY,
-        async (index) => fetchOne(feeds[index]),
-    );
-    for (let i = 0; i < otherIndexes.length; i += 1) {
-        results[otherIndexes[i]] = otherResults[i];
-    }
-
-    for (let i = 0; i < tickerIndexes.length; i += 1) {
-        const index = tickerIndexes[i];
-        try {
-            results[index] = { status: 'fulfilled', value: await fetchOne(feeds[index]) };
-        } catch (reason) {
-            results[index] = { status: 'rejected', reason };
-        }
-        if (i < tickerIndexes.length - 1) {
-            await new Promise((resolve) => setTimeout(resolve, TICKER_FEED_GAP_MS));
-        }
-    }
-
-    return results;
 }
 
 function normalizeItem(item, feed, parsedFeed, fetchedAt, enrich) {
@@ -453,12 +390,21 @@ await Actor.main(async () => {
 
         await Actor.setStatusMessage(`Fetching ${feeds.length} feed(s)...`);
 
+        const yahooCircuit = createYahooRateLimitCircuit();
+        const isYahooTickerFeed = (feed) => Boolean(feed.ticker && feed.name === 'Yahoo Finance');
         const feedResults = await fetchAllFeeds(feeds, async (feed) => {
-            const parsedFeed = await parseFeedWithRetries(parser, feed, feedRetries, requestTimeoutMs);
+            const parsedFeed = await parseFeedWithRetries(parser, feed, feedRetries, requestTimeoutMs, isYahooTickerFeed(feed) ? {
+                onFailure: (error) => {
+                    const open = yahooCircuit.recordFailure(error);
+                    if (open) log.warning('Yahoo returned consecutive rate-limit errors; switching remaining ticker feeds to Google News.');
+                    return open;
+                },
+                onSuccess: yahooCircuit.recordSuccess,
+            } : undefined);
             const items = processFeedItems(parsedFeed, feed, fetchedAt, filters, { enrich, maxItemsPerFeed });
             log.info(`Fetched ${parsedFeed.items?.length || 0} item(s), kept ${items.length} from ${feedLabel(feed) || feed.url}`);
             return { itemCount: parsedFeed.items?.length || 0, items };
-        });
+        }, { shouldSkipTickerFeed: (feed) => isYahooTickerFeed(feed) && yahooCircuit.isOpen() });
 
         const results = [];
         const failures = [];
@@ -484,7 +430,7 @@ await Actor.main(async () => {
                 const errorMessage = outcome.reason?.message || String(outcome.reason);
                 failures.push({ feed: feed.url, name: feedLabel(feed), error: errorMessage });
                 feedStats.push({ feed: feed.url, name: feedLabel(feed), status: 'failed', error: errorMessage });
-                log.warning(`Feed permanently failed: ${feed.url} — ${errorMessage}`);
+                log.warning(`${outcome.reason?.skippedDueToRateLimit ? 'Feed skipped' : 'Feed permanently failed'}: ${feed.url} — ${errorMessage}`);
 
                 // Yahoo ticker RSS is often 429 from cloud IPs even when browsers work.
                 // Fall back to Google News for that symbol so watchlists still get coverage.
@@ -510,6 +456,7 @@ await Actor.main(async () => {
                 language: input.searchLanguage,
                 country: input.searchCountry,
                 hoursBack,
+                maxQueries: MAX_TICKER_FEEDS,
             });
             for (const entry of fallbackSkipped) {
                 warn(warnings, `Ticker Google News fallback skipped "${entry.query}": ${entry.reason}`);
@@ -600,20 +547,12 @@ await Actor.main(async () => {
                 userAgent: USER_AGENT,
             });
             if (publisherUrlStats.attempted) log.info('Publisher URL resolve', publisherUrlStats);
-        }
-
-        const byKey = new Map();
-        let candidates = [];
-
-        for (const item of results) {
-            const existing = deduplicate ? byKey.get(item.dedupeKey) : null;
-            if (existing) {
-                mergeDuplicate(existing, item);
-                continue;
+            if (publisherUrlStats.budgetExceeded) {
+                warn(warnings, 'Publisher URL resolution reached its 30-second budget; unresolved Google News links were retained.');
             }
-            byKey.set(item.dedupeKey, item);
-            candidates.push(item);
         }
+
+        let candidates = deduplicate ? deduplicateArticles(results, mergeDuplicate) : results;
 
         candidates.sort((a, b) => {
             const aDate = a.publishedDate ? Date.parse(a.publishedDate) : 0;
@@ -622,6 +561,7 @@ await Actor.main(async () => {
         });
 
         let seenState = null;
+        let seenAliasesAdded = false;
         let skippedAlreadySeen = 0;
         if (onlyNewArticles) {
             const stateKey = deriveStateKey({
@@ -640,7 +580,7 @@ await Actor.main(async () => {
             seenState = { store, seen, stateKey };
             abortSeenState = seenState;
             const before = candidates.length;
-            candidates = candidates.filter((item) => !seen[item.dedupeKey]);
+            ({ candidates, aliasesAdded: seenAliasesAdded } = filterSeenArticles(candidates, seen));
             skippedAlreadySeen = before - candidates.length;
             log.info(`Skipped ${skippedAlreadySeen} article(s) already returned by earlier runs (state key ${stateKey}).`);
         }
@@ -671,14 +611,14 @@ await Actor.main(async () => {
             log.info(`Projecting dataset to ${[...new Set(input.outputFields.map(String).filter(Boolean))].length} field(s).`);
         }
         if (seenState && output.length) {
-            pendingSeenKeys = output.map((item) => item.dedupeKey);
+            pendingSeenKeys = output.flatMap(articleDedupeKeys);
         }
 
         if (toPush.length) {
             await Actor.pushData(toPush);
         }
 
-        if (seenState && output.length) {
+        if (seenState && (output.length || seenAliasesAdded)) {
             seenState.seen = await saveSeenArticles(
                 seenState.store,
                 seenState.stateKey,

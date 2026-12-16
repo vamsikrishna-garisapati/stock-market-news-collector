@@ -186,7 +186,42 @@ export function canonicalizeUrl(url) {
 const GOOGLE_NEWS_HOST = 'news.google.com';
 const GOOGLE_NEWS_BATCHEXECUTE_URL = 'https://news.google.com/_/DotsSplashUi/data/batchexecute';
 const PUBLISHER_URL_RESOLVE_CONCURRENCY = 5;
+const PUBLISHER_URL_RESOLVE_BUDGET_MS = 30_000;
 const DEFAULT_RESOLVE_USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const articleKeyAliases = new WeakMap();
+
+export function articleDedupeKeys(article) {
+    return [...new Set([article.dedupeKey, ...(articleKeyAliases.get(article) || [])].filter(Boolean))];
+}
+
+export function mergeArticleDedupeKeys(target, source) {
+    articleKeyAliases.set(target, [...new Set([...articleDedupeKeys(target), ...articleDedupeKeys(source)])]);
+}
+
+export function deduplicateArticles(articles, mergeDuplicate) {
+    const byKey = new Map();
+    const candidates = [];
+    const positions = new Map();
+    const removed = new Set();
+    for (const article of articles) {
+        const matches = [...new Set(articleDedupeKeys(article).map((key) => byKey.get(key)).filter(Boolean))];
+        if (!matches.length) {
+            positions.set(article, candidates.length);
+            candidates.push(article);
+            for (const key of articleDedupeKeys(article)) byKey.set(key, article);
+            continue;
+        }
+        matches.sort((a, b) => positions.get(a) - positions.get(b));
+        const existing = matches[0];
+        for (const duplicate of [...matches.slice(1), article]) {
+            mergeArticleDedupeKeys(existing, duplicate);
+            mergeDuplicate(existing, duplicate);
+            if (duplicate !== article) removed.add(duplicate);
+        }
+        for (const key of articleDedupeKeys(existing)) byKey.set(key, existing);
+    }
+    return candidates.filter((article) => !removed.has(article));
+}
 
 /** True for Google News article/read wrapper URLs (including RSS article links). */
 export function isGoogleNewsArticleUrl(url) {
@@ -241,13 +276,14 @@ function parseBatchexecutePublisherUrl(body) {
     return loose[1].replace(/\\u003d/g, '=').replace(/\\\//g, '/');
 }
 
-async function fetchGoogleNewsDecodeParams(articleId, { timeoutMs, userAgent, fetchImpl }) {
+async function fetchGoogleNewsDecodeParams(articleId, { timeoutMs, userAgent, fetchImpl, signal }) {
     for (const prefix of ['articles', 'rss/articles']) {
+        if (signal?.aborted) return null;
         try {
             const response = await fetchImpl(`https://${GOOGLE_NEWS_HOST}/${prefix}/${articleId}`, {
                 headers: { 'User-Agent': userAgent, Accept: 'text/html' },
                 redirect: 'follow',
-                signal: AbortSignal.timeout(timeoutMs),
+                signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
             });
             if (!response.ok) continue;
 
@@ -272,13 +308,14 @@ export async function resolveGoogleNewsPublisherUrl(url, {
     timeoutMs = 15_000,
     userAgent = DEFAULT_RESOLVE_USER_AGENT,
     fetchImpl = globalThis.fetch,
+    signal,
 } = {}) {
     const articleId = googleNewsArticleId(url);
     if (!articleId) return url;
 
     try {
-        const params = await fetchGoogleNewsDecodeParams(articleId, { timeoutMs, userAgent, fetchImpl });
-        if (!params) return url;
+        const params = await fetchGoogleNewsDecodeParams(articleId, { timeoutMs, userAgent, fetchImpl, signal });
+        if (!params || signal?.aborted) return url;
 
         const requestBody = [
             'garturlreq',
@@ -309,11 +346,12 @@ export async function resolveGoogleNewsPublisherUrl(url, {
                 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
             },
             body: `f.req=${encodeURIComponent(fReq)}`,
-            signal: AbortSignal.timeout(timeoutMs),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
         });
         if (!response.ok) return url;
 
         const publisherUrl = parseBatchexecutePublisherUrl(await response.text());
+        if (signal?.aborted) return url;
         if (!publisherUrl || !isValidHttpUrl(publisherUrl) || isGoogleNewsArticleUrl(publisherUrl)) {
             return url;
         }
@@ -332,37 +370,58 @@ export async function resolvePublisherUrls(articles, {
     timeoutMs = 15_000,
     userAgent = DEFAULT_RESOLVE_USER_AGENT,
     concurrency = PUBLISHER_URL_RESOLVE_CONCURRENCY,
+    budgetMs = PUBLISHER_URL_RESOLVE_BUDGET_MS,
     fetchImpl = globalThis.fetch,
 } = {}) {
     const targets = articles.filter((article) => isGoogleNewsArticleUrl(article?.articleLink));
     if (!targets.length) {
-        return { attempted: 0, resolved: 0, failed: 0 };
+        return { attempted: 0, resolved: 0, failed: 0, skipped: 0, budgetExceeded: false };
     }
 
+    const groups = new Map();
+    for (const article of targets) {
+        const id = googleNewsArticleId(article.articleLink);
+        if (!groups.has(id)) groups.set(id, []);
+        groups.get(id).push(article);
+    }
+    const batches = [...groups.values()];
     let next = 0;
+    let attempted = 0;
     let resolved = 0;
     let failed = 0;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), budgetMs);
 
     async function worker() {
-        while (next < targets.length) {
-            const article = targets[next];
+        while (next < batches.length && !controller.signal.aborted) {
+            const batch = batches[next];
             next += 1;
-            const original = article.articleLink;
-            const publisher = await resolveGoogleNewsPublisherUrl(original, { timeoutMs, userAgent, fetchImpl });
+            attempted += batch.length;
+            const original = batch[0].articleLink;
+            const publisher = await resolveGoogleNewsPublisherUrl(original, {
+                timeoutMs, userAgent, fetchImpl, signal: controller.signal,
+            });
             if (publisher && publisher !== original) {
-                article.articleLink = publisher;
-                article.dedupeKey = publisher;
-                resolved += 1;
+                for (const article of batch) {
+                    articleKeyAliases.set(article, articleDedupeKeys(article));
+                    article.articleLink = publisher;
+                    article.dedupeKey = publisher;
+                }
+                resolved += batch.length;
             } else {
-                failed += 1;
+                failed += batch.length;
             }
         }
     }
 
-    const workers = Math.min(Math.max(1, concurrency), targets.length);
-    await Promise.all(Array.from({ length: workers }, worker));
+    try {
+        const workers = Math.min(Math.max(1, concurrency), batches.length);
+        await Promise.all(Array.from({ length: workers }, worker));
+    } finally {
+        clearTimeout(timer);
+    }
 
-    return { attempted: targets.length, resolved, failed };
+    return { attempted, resolved, failed, skipped: targets.length - attempted, budgetExceeded: controller.signal.aborted };
 }
 
 export function escapeRegex(value) {
@@ -547,7 +606,7 @@ export function buildGoogleNewsQuery(query, { hoursBack = 0 } = {}) {
     return q;
 }
 
-export function buildGoogleNewsFeeds(queries, { language = 'en', country = 'US', hoursBack = 0 } = {}) {
+export function buildGoogleNewsFeeds(queries, { language = 'en', country = 'US', hoursBack = 0, maxQueries = MAX_SEARCH_QUERIES } = {}) {
     const feeds = [];
     const skipped = [];
     const lang = LANGUAGE_PATTERN.test(String(language).toLowerCase()) ? String(language).toLowerCase() : 'en';
@@ -559,8 +618,8 @@ export function buildGoogleNewsFeeds(queries, { language = 'en', country = 'US',
         if (!query || seen.has(query.toLowerCase())) continue;
         seen.add(query.toLowerCase());
 
-        if (feeds.length >= MAX_SEARCH_QUERIES) {
-            skipped.push({ query, reason: `only the first ${MAX_SEARCH_QUERIES} search queries are used` });
+        if (feeds.length >= maxQueries) {
+            skipped.push({ query, reason: `only the first ${maxQueries} search queries are used` });
             continue;
         }
 

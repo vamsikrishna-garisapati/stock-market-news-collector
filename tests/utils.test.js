@@ -1,7 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { EVENT_TYPE_IDS } from '../src/enrich.js';
-import { FEED_PRESETS } from '../src/feeds.js';
+import {
+    FEED_PRESETS,
+    createYahooRateLimitCircuit,
+    fetchAllFeeds,
+    parseFeedWithRetries,
+} from '../src/feeds.js';
 import {
     DEFAULT_INCLUDE_KEYWORDS,
     MAX_SEARCH_QUERIES,
@@ -152,6 +157,84 @@ describe('isRateLimitError / feedRetryDelayMs', () => {
         assert.equal(feedRetryDelayMs(0, { statusCode: 429 }), 2000);
         assert.equal(feedRetryDelayMs(1, { statusCode: 429 }), 4000);
         assert.equal(feedRetryDelayMs(3, { statusCode: 429 }), 15000);
+    });
+});
+
+describe('Yahoo rate-limit fallback', () => {
+    const parser = { parseString: async (text) => ({ text }) };
+
+    it('stops Yahoo requests after two consecutive 429s and skips delays for remaining tickers', async () => {
+        const tickers = Array.from({ length: MAX_TICKER_FEEDS }, (_, i) => `T${i}`);
+        const feeds = [{ name: 'Other', url: 'https://example.com/rss' }, ...buildTickerFeeds(tickers).feeds];
+        const circuit = createYahooRateLimitCircuit();
+        const requests = [];
+        const delays = [];
+        const fetchText = async (url) => {
+            requests.push(url);
+            if (url.includes('yahoo.com')) throw new Error('HTTP 429');
+            return { text: 'ok' };
+        };
+        const sleep = async (ms) => { delays.push(ms); };
+        const results = await fetchAllFeeds(feeds, (feed) => parseFeedWithRetries(
+            parser, feed, 3, 5_000, {
+                fetchText,
+                sleep,
+                ...(feed.ticker ? { onFailure: circuit.recordFailure, onSuccess: circuit.recordSuccess } : {}),
+            },
+        ), { shouldSkipTickerFeed: () => circuit.isOpen(), sleep });
+
+        assert.equal(results[0].status, 'fulfilled');
+        assert.equal(requests.filter((url) => url.includes('yahoo.com')).length, 2);
+        assert.deepEqual(delays, [2_000]);
+        assert.equal(results[1].reason.message, 'HTTP 429');
+        assert.equal(results.slice(2).length, 19);
+        assert.ok(results.slice(2).every((result) => result.status === 'rejected' && result.reason.skippedDueToRateLimit));
+        assert.ok(results.slice(2).every((result) => isRateLimitError(result.reason)));
+
+        const fallback = buildGoogleNewsFeeds(tickers, { maxQueries: MAX_TICKER_FEEDS });
+        assert.equal(fallback.feeds.length, 20);
+        assert.equal(fallback.skipped.length, 0);
+    });
+
+    it('continues Yahoo feeds after intermittent 429s recover', async () => {
+        const feeds = buildTickerFeeds(['AAPL', 'TSLA']).feeds;
+        const circuit = createYahooRateLimitCircuit();
+        const attempts = new Map();
+        const delays = [];
+        const sleep = async (ms) => { delays.push(ms); };
+        const fetchText = async (url) => {
+            const count = (attempts.get(url) || 0) + 1;
+            attempts.set(url, count);
+            if (count === 1) throw new Error('HTTP 429');
+            return { text: 'ok' };
+        };
+        const results = await fetchAllFeeds(feeds, (feed) => parseFeedWithRetries(parser, feed, 0, 5_000, {
+            fetchText, sleep, onFailure: circuit.recordFailure, onSuccess: circuit.recordSuccess,
+        }), { shouldSkipTickerFeed: () => circuit.isOpen(), sleep });
+        assert.ok(results.every((result) => result.status === 'fulfilled'));
+        assert.deepEqual([...attempts.values()], [2, 2]);
+        assert.equal(circuit.isOpen(), false);
+        assert.deepEqual(delays, [2_000, 1_500, 2_000]);
+    });
+
+    it('retains normal retries for non-rate-limit Yahoo errors and other feeds', async () => {
+        const circuit = createYahooRateLimitCircuit();
+        const feed = { url: 'https://example.com/rss' };
+        let attempts = 0;
+        await assert.rejects(parseFeedWithRetries(parser, feed, 1, 5_000, {
+            fetchText: async () => { attempts += 1; throw new Error('HTTP 500'); },
+            sleep: async () => {},
+            onFailure: circuit.recordFailure,
+        }), /HTTP 500/);
+        assert.equal(attempts, 2);
+        assert.equal(circuit.isOpen(), false);
+
+        attempts = 0;
+        await assert.rejects(parseFeedWithRetries(parser, feed, 1, 5_000, {
+            fetchText: async () => { attempts += 1; throw new Error('HTTP 429'); },
+            sleep: async () => {},
+        }), /HTTP 429/);
+        assert.equal(attempts, 3);
     });
 });
 

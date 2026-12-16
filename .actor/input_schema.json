@@ -236,7 +236,7 @@
     "feedRetries": {
       "title": "Feed retries",
       "type": "integer",
-      "description": "Number of retries after the first failed attempt for each feed.",
+      "description": "Number of retries after the first failed attempt for each feed. Repeated Yahoo rate limits may end retries early and trigger Google News fallback.",
       "default": 1,
       "minimum": 0,
       "maximum": 3

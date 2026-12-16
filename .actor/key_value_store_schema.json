@@ -61,6 +61,17 @@
             "type": "boolean",
             "description": "True when output was cut to stay within the user's maximum cost per run."
           },
+          "publisherUrlStats": {
+            "type": ["object", "null"],
+            "description": "Google News resolution counts; skipped links retain their redirects when the 30-second budget expires.",
+            "properties": {
+              "attempted": { "type": "integer", "minimum": 0 },
+              "resolved": { "type": "integer", "minimum": 0 },
+              "failed": { "type": "integer", "minimum": 0 },
+              "skipped": { "type": "integer", "minimum": 0 },
+              "budgetExceeded": { "type": "boolean" }
+            }
+          },
           "fullTextStats": {
             "type": ["object", "null"],
             "description": "Count of articles per fullTextStatus when includeFullText is true.",
@@ -89,7 +100,7 @@
           },
           "failures": {
             "type": "array",
-            "description": "Feeds that could not be fetched after retries.",
+            "description": "Feeds that failed or were skipped after repeated Yahoo rate limits.",
             "items": {
               "type": "object",
               "properties": {
